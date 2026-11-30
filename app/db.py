@@ -24,6 +24,7 @@ def init_db(app):
             "CREATE TABLE IF NOT EXISTS tasks ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "title TEXT NOT NULL, "
-            "done INTEGER NOT NULL DEFAULT 0)"
+            "done INTEGER NOT NULL DEFAULT 0, "
+            "priority TEXT NOT NULL DEFAULT 'normale')"
         )
         db.commit()
