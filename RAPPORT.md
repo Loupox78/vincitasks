@@ -158,6 +158,137 @@ Deux pushs rapprochés sur la PR #7 : l'exécution #10 a été **annulée** auto
 
 ## Jour 2 – Build, versionnement et déploiement continu
 
+### 1. Dockerfile
+
+| Exigence | Mise en œuvre |
+|---|---|
+| Multi-stage | Étape `build` : `pip install --prefix=/install` ; l'image finale ne fait que `COPY --from=build /install /usr/local` (pip et fichiers temporaires restent dans l'étape de build). |
+| Image de base | `python:3.12-slim` pour les deux étapes. |
+| Non root | Utilisateur `vincitasks`, **UID 10001**, `USER 10001`. |
+| Serveur | `gunicorn -b 0.0.0.0:8000 wsgi:app`. |
+| Version | `ARG APP_VERSION` recopié dans `ENV APP_VERSION`, renvoyé par `/health`. |
+| Base de données | `VINCITASKS_DB=/tmp/vincitasks.db` (seul répertoire inscriptible pour l'utilisateur non root). |
+| HEALTHCHECK | Appel de `/health` en Python (l'image slim ne contient pas `curl`). |
+| Cache des couches | `requirements.txt` copié et installé **avant** le code ; `ARG APP_VERSION` placé en fin de fichier pour qu'un changement de version n'invalide pas la couche des dépendances. |
+
+`.dockerignore` : `.git`, `.github`, `.venv`, `tests`, `*.db`, caches Python, captures et rapport (contexte de build réduit, aucun fichier inutile ou sensible dans l'image).
+
+### 2. Tailles d'images
+
+| Image | Base | Taille sur disque | Taille compressée (téléchargée) |
+|---|---|---|---|
+| `vincitasks:local` | `python:3.12-slim` | **222 Mo** | **47,6 Mo** |
+| `vincitasks:full` | `python:3.12` | **1,62 Go** | **405 Mo** |
+
+![Comparaison des tailles](captures/docker-tailles.png)
+
+L'image slim est environ **7 fois plus petite** sur disque et **8,5 fois plus légère** à télécharger. La base complète embarque une Debian
+avec compilateurs, en-têtes et outils de build inutiles à l'exécution. Gains : déploiement et retour arrière plus rapides (moins de données
+à tirer), stockage réduit dans le registre et surtout **surface d'attaque réduite** (moins de paquets, donc moins de CVE à corriger).
+
+### 3. Publication de l'image (`cd.yml`, job `image`)
+
+- Déclenché sur push dans `main` et sur les tags `v*.*.*`.
+- `permissions: {}` au niveau du workflow, puis **par job** : `image` → `contents: read` + `packages: write` uniquement.
+- Buildx (`docker/setup-buildx-action@v3`), connexion à `ghcr.io` avec `secrets.GITHUB_TOKEN` : **aucun secret en clair**.
+- Tags calculés par `docker/metadata-action@v5` : `type=sha` et `type=semver,pattern={{version}}` (`latest` ajouté automatiquement sur une version semver).
+- `docker/build-push-action@v6` avec `APP_VERSION=${{ steps.meta.outputs.version }}` et le cache `type=gha,mode=max`
+  (lors d'un rebuild, 44 % des étapes ont été servies par le cache, build en 7 s).
+- `concurrency` avec `cancel-in-progress: false` : contrairement à la CI, on n'annule jamais une publication ou un déploiement en cours.
+
+![Exécution CD](captures/cd-run.png)
+
+### 4. Version 1.0.0 : tag et digest
+
+Digest de l'image `1.0.0` : **`sha256:6370e9e653361e98a8e91a14c049a77128342e5ad57de7ebb2a199196fe23b5e`**
+
+Les tags `latest`, `1.0.0` et `sha-46eac9a` pointent tous vers ce même digest : le tag `v1.0.0` a été posé sur le commit déjà construit,
+l'image est donc identique et porte simplement trois étiquettes.
+
+![Package GHCR](captures/package-tags.png)
+
+**Tag ou digest ?** Un tag est une étiquette lisible mais **mobile** : on peut la faire pointer vers une autre image en repoussant le même tag.
+Un digest est l'empreinte SHA-256 du contenu de l'image : il est **immuable**, donc déployer par digest garantit que l'image exécutée
+est exactement celle qui a été construite, testée et approuvée.
+
+### 5. Environnements et déploiement continu
+
+| Environnement | Protection | Branches / tags autorisés |
+|---|---|---|
+| `recette` | Aucune (déploiement automatique) | `main`, `v*` |
+| `production` | **Required reviewer** (Mems932), **Prevent self-review**, pas de contournement administrateur | `main`, `v*` |
+
+![Environnement production](captures/env-production.png)
+
+Chaîne : `image` → `deploy-recette` → `deploy-production`.
+
+- Le job `image` expose deux sorties : `version` et `image` = `ghcr.io/loupox78/vincitasks@<digest>` (référence immuable).
+- Les jobs de déploiement n'ont que `contents: read` + `packages: read`, se connectent à GHCR, **déploient par digest**
+  (`scripts/deploy.sh`) puis lancent `scripts/smoke-test.sh`, qui vérifie que `/health` répond **avec la version attendue**
+  (un conteneur qui répond avec une autre version fait échouer le déploiement).
+- Les sorties sont passées aux scripts par variables d'environnement (`env:`) et non interpolées dans le shell, pour éviter toute injection de commande.
+- `.gitattributes` (`*.sh text eol=lf`) garantit des fins de ligne Unix pour les scripts.
+
+![Pipeline CD](captures/cd-pipeline.png)
+
+La production attend l'approbation d'un relecteur ; l'auteur ne peut pas s'auto-approuver :
+
+![Attente d'approbation](captures/attente-approbation.png)
+
+Après approbation par Mems932, le job écrit un résumé (image par digest, version, commit, auteur, date) :
+
+![Résumé de déploiement](captures/resume-deploiement.png)
+
+### 6. Release v1.1.0 et justification semver
+
+Job `release` : uniquement sur les tags (`if: startsWith(github.ref, 'refs/tags/v')`), après la production, seul job à disposer de
+`contents: write`. Il exécute `gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag`.
+
+![Job release](captures/release-job.png)
+
+**Pourquoi un incrément mineur (1.0.0 → 1.1.0) ?** Selon le versionnement sémantique (MAJEUR.MINEUR.CORRECTIF), on incrémente le MINEUR
+pour une **nouvelle fonctionnalité rétrocompatible**. Le champ `priorite` est une fonctionnalité nouvelle, mais **optionnelle** : il a une valeur par
+défaut (`normale`), un client existant qui crée une tâche sans ce champ fonctionne exactement comme avant, et le champ ajouté dans les réponses
+ne casse pas les clients qui l'ignorent. Ce n'est pas un correctif (pas de bug corrigé) ni une rupture de contrat (pas de MAJEUR).
+
+### 7. Retour arrière et exercice d'incident
+
+`rollback.yml` : `workflow_dispatch` avec une entrée `version` obligatoire, exécuté dans l'environnement **production** (donc avec approbation).
+Il valide d'abord le format `X.Y.Z` de l'entrée, tire `ghcr.io/loupox78/vincitasks:<version>` en échouant explicitement si l'image n'existe pas,
+résout son digest, déploie **par digest** puis lance le test de fumée avec cette version.
+
+Scénario : la 1.1.0 est déclarée défectueuse, retour à la 1.0.0.
+
+| Jalon | Heure (Paris) |
+|---|---|
+| Décision et déclenchement du rollback* | ≈ 15:11:02 |
+| Approbation production (Mems932) | ≈ 15:11:51 |
+| Test de fumée réussi | **15:12:09** |
+| **Temps de restauration mesuré** | **≈ 1 min 07 s** |
+
+\* L'heure exacte de la décision n'a pas été notée ; l'heure de déclenchement du workflow (horodatée par GitHub) est utilisée comme
+référence, le rollback ayant été lancé immédiatement après la décision. Le temps réel est donc très légèrement supérieur.
+
+Le digest restauré (`sha256:6370e9e6…`) est **identique** à celui de la 1.0.0 relevé au §4 : le retour arrière redéploie l'image d'origine,
+au bit près, et non une reconstruction.
+
+![Rollback](captures/rollback.png)
+
+Analyse : sur 1 min 07 s, le job lui-même ne dure que **18 s** ; environ **49 s** sont passées à attendre l'approbation humaine.
+
+**Deux pistes pour réduire le temps de restauration :**
+1. **Réduire l'attente d'approbation**, poste le plus coûteux : plusieurs approbateurs d'astreinte, ou un environnement dédié au rollback avec
+   une règle allégée (la version ciblée a déjà été validée en production), tout en gardant la traçabilité.
+2. **Raccourcir le déploiement** : conserver les images précédentes en cache sur la cible (pas de `docker pull`), ou passer à un déploiement
+   blue/green où l'ancienne version reste démarrée et où le rollback se réduit à une bascule de trafic ; le test de fumée peut aussi interroger
+   `/health` plus fréquemment que toutes les 2 s.
+
+### 8. Difficultés rencontrées
+
+- **Remote Git en minuscules** (`loupox78`) : GitHub redirigeait avec un avertissement « This repository moved » ; corrigé avec `git remote set-url`.
+- **« Allow administrators to bypass »** coché par défaut sur l'environnement production : décoché, sinon l'administrateur pouvait déployer sans approbation.
+- **Comparaison slim / complète** : réalisée sans modifier le Dockerfile, en substituant la base à la volée (`sed ... | docker build -f -`).
+
 ## Jour 3 – Sécurité dans le pipeline (secrets, SAST, SCA)
 
 ## Jour 4 – DAST, non-régression, performance du pipeline
