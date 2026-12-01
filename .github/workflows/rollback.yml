@@ -1,0 +1,72 @@
+name: Rollback production
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version à restaurer (ex : 1.0.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: rollback-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback production
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Valider la version demandée
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version invalide : '$VERSION' (format attendu : X.Y.Z)"
+            exit 1
+          fi
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tirer l'image et résoudre son digest
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}"
+          if ! docker pull "$IMAGE"; then
+            echo "::error::L'image ${IMAGE} n'existe pas dans le registre"
+            exit 1
+          fi
+          REF=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          echo "Image résolue : ${REF}"
+          echo "IMAGE_REF=${REF}" >> "$GITHUB_ENV"
+
+      - name: Déployer la version précédente
+        run: bash scripts/deploy.sh production "$IMAGE_REF"
+
+      - name: Test de fumée
+        run: bash scripts/smoke-test.sh "$VERSION"
+
+      - name: Résumé du retour arrière
+        run: |
+          {
+            echo "## Retour arrière en production"
+            echo ""
+            echo "| Élément | Valeur |"
+            echo "|---|---|"
+            echo "| Version restaurée | \`${VERSION}\` |"
+            echo "| Image | \`${IMAGE_REF}\` |"
+            echo "| Déclenché par | @${GITHUB_ACTOR} |"
+            echo "| Test de fumée OK | $(date -u '+%Y-%m-%d %H:%M:%S UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"
