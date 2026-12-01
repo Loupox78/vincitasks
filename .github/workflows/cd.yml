@@ -54,3 +54,71 @@ jobs:
 
       - id: ref
         run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  deploy-recette:
+    name: Déploiement recette
+    needs: image
+    runs-on: ubuntu-latest
+    environment:
+      name: recette
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+      VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Déployer par digest
+        run: bash scripts/deploy.sh recette "$IMAGE"
+
+      - name: Test de fumée
+        run: bash scripts/smoke-test.sh "$VERSION"
+
+  deploy-production:
+    name: Déploiement production
+    needs: [image, deploy-recette]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+      VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Déployer par digest
+        run: bash scripts/deploy.sh production "$IMAGE"
+
+      - name: Test de fumée
+        run: bash scripts/smoke-test.sh "$VERSION"
+
+      - name: Résumé du déploiement
+        run: |
+          {
+            echo "## Déploiement en production"
+            echo ""
+            echo "| Élément | Valeur |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Auteur | @${GITHUB_ACTOR} |"
+            echo "| Date | $(date -u '+%Y-%m-%d %H:%M:%S UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"
