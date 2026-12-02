@@ -1,0 +1,3 @@
+# Secrets présents dans l'historique Git (commit d'import initial), révoqués le 2026-12-02.
+# Ils ont été retirés du code (app/config.py lit désormais les variables d'environnement).
+3470061a4bf418bef71396d9a49263d0033a8a13:app/config.py:generic-api-key:10
