@@ -345,11 +345,12 @@ Aucun outil n'a trouvé les trois secrets : leur combinaison reste incomplète, 
 
 Workflow `security.yml`, job **Secrets (gitleaks)**, avec `fetch-depth: 0` pour disposer de tout l'historique.
 
-**Le job échoue-t-il alors que les secrets ont été retirés ?** *(à compléter avec le résultat observé)*
-Retirer un secret du code ne le retire pas de l'historique : un scan complet (`gitleaks git`, ou le job lancé manuellement) le retrouve dans le
-commit `3470061`. Sur une PR, l'action ne scanne que les commits de la PR ; le secret étant dans le commit initial, il n'est signalé que lors
-d'un scan complet. Le secret étant révoqué, son empreinte est déclarée dans `.gitleaksignore` avec la date de révocation (2026-12-02) :
-c'est une exception tracée et justifiée, pas un masquage.
+**Le job échoue-t-il alors que les secrets ont été retirés ?** Sur la PR #13, le job **Secrets (gitleaks)** est **vert**.
+Ce n'est pas parce que le dépôt est sain : sur un évènement `pull_request`, `gitleaks-action` ne scanne que les **commits de la PR**, et le
+secret se trouve dans le commit d'import initial `3470061`, hors de cette plage. En revanche, un scan de **tout l'historique** (`gitleaks git`
+en local, ou le job lancé manuellement via `workflow_dispatch`) le retrouve toujours : retirer un secret du code ne le retire pas de
+l'historique. C'est pourquoi le secret, révoqué, est déclaré dans `.gitleaksignore` par son empreinte, avec la date de révocation
+(2026-12-02) : c'est une exception tracée et justifiée, pas un masquage, et un scan complet repasse au vert sans réécrire l'historique.
 
 Hook pre-commit gitleaks : un commit contenant un faux jeton `ghp_…` est refusé avant même d'atteindre le dépôt.
 
