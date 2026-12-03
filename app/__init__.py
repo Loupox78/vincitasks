@@ -18,7 +18,9 @@ def create_app(test_config=None):
     def security_headers(response):
         """En-têtes de sécurité ajoutés à toutes les réponses (correctifs DAST)."""
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
+        )
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
