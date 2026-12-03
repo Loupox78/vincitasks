@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "captures/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -17,6 +18,7 @@ jobs:
   lint:
     name: Lint (ruff)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -35,6 +37,7 @@ jobs:
     name: Tests (Python ${{ matrix.python-version }})
     needs: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     strategy:

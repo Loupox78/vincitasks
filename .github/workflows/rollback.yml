@@ -18,6 +18,7 @@ jobs:
   rollback:
     name: Rollback production
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: production
     permissions:
