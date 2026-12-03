@@ -398,21 +398,33 @@ s'exécute que si le CD a réussi (`github.event.workflow_run.conclusion == 'suc
 (recette simulée, comme au jour 2), vérifie `/health`, crée une tâche, lance `zap-baseline.py` sur `/tasks` avec `zap-rules.tsv`, puis archive
 `zap-rapport.html` et `zap-rapport.json` (`if: always()`, conservés **90 jours** : PSSI R10). Droits du job : `contents: read` uniquement.
 
-| Règle ZAP | Décision | Justification (lien PSSI) |
-|---|---|---|
-| 10021 · X-Content-Type-Options manquant | **FAIL** | Sans `nosniff`, un navigateur peut réinterpréter une réponse JSON comme script (XSS par confusion de type). Anomalie de sévérité moyenne : **bloquante** selon R4. |
-| 10038 · Content-Security-Policy absente | **WARN** | Une API JSON n'exécute pas de contenu actif, le risque est plus faible ; l'en-tête est tout de même ajouté (défense en profondeur) et l'alerte reste visible sans bloquer. |
-| 10049 · Contenu non stockable | **IGNORE** | C'est le comportement **voulu** : `Cache-Control: no-store` empêche la mise en cache de données métier par un proxy ou le navigateur. L'alerte est informative et ne représente pas un risque. |
+**Preuve avant / après** : un scan a été lancé (`workflow_dispatch`) sur une branche de test `test/dast-sans-entetes`, identique à `main` mais
+**sans les en-têtes de sécurité**, puis sur le code corrigé, déployé automatiquement après le CD.
 
-*(Alertes supplémentaires relevées dans le rapport HTML : à compléter après la première exécution.)*
+| Scan | Résultat ZAP | Job |
+|---|---|---|
+| Sans en-têtes (exécution `47086551353`) | `FAIL-NEW: 1  WARN-NEW: 3  IGNORE: 1  PASS: 63` | **Échec** : `X-Content-Type-Options Header Missing [10021]` |
+| Code corrigé, après le CD (exécution `47086120101`, 1 min 31 s) | `FAIL-NEW: 0  WARN-NEW: 1  IGNORE: 1  PASS: 66` | **Succès** ; reste `CSP: Failure to Define Directive with No Fallback [10055]` |
+| Après correction de la CSP | *0 FAIL, 0 WARN attendu* | *à confirmer* |
+
+Décisions par alerte (fichier `zap-rules.tsv`, ajusté par rapport au fichier fourni) :
+
+| Règle ZAP | Risque ZAP | Décision | Justification (lien PSSI) |
+|---|---|---|---|
+| 10021 · X-Content-Type-Options manquant | Faible | **FAIL** | Sans `nosniff`, un navigateur peut réinterpréter une réponse JSON comme script (XSS par confusion de type). Correctif trivial et sans effet de bord : on le rend bloquant pour éviter toute régression. |
+| 10038 · Content-Security-Policy absente | **Moyen** | **FAIL** *(WARN dans le fichier fourni)* | ZAP la classe en sévérité **moyenne** : la règle **R4** impose que les anomalies moyennes ou supérieures soient **bloquantes**. L'en-tête est en place, le passer en FAIL empêche qu'il disparaisse. |
+| 10055 · CSP sans directive de repli | **Moyen** | **FAIL** | Apparue après l'ajout de la CSP : `frame-ancestors`, `form-action` et `base-uri` ne héritent pas de `default-src`. Sévérité moyenne, donc bloquante (R4) ; corrigée en ajoutant `form-action 'none'; base-uri 'none'`. |
+| 10063 · Permissions-Policy absente | Faible | **WARN** | Une API JSON n'utilise ni caméra ni géolocalisation : risque faible, non bloquant selon R4. L'en-tête est tout de même ajouté (défense en profondeur). |
+| 90004 · Cross-Origin-Resource-Policy absente | Faible | **WARN** | Limite la lecture de nos réponses par d'autres origines ; risque faible, non bloquant. Corrigé (`same-origin`). |
+| 10049 · Contenu stockable / non stockable | Informatif | **IGNORE** | Sans `no-store`, ZAP signale un contenu mis en cache ; avec `no-store`, il signale l'inverse. C'est une **information**, pas une faille : le comportement voulu (`no-store`, pas de données métier en cache) est assuré et vérifié par le test de non-régression. |
 
 ### 2. Correctifs et test de non-régression
 
-Fonction `@app.after_request` dans `app/__init__.py` : `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`,
+Fonction `@app.after_request` dans `app/__init__.py` : `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'`,
 `Cache-Control: no-store`, ainsi que `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` et `Permissions-Policy`.
 Le hook s'applique à **toutes** les réponses, y compris les erreurs 404.
 
-`tests/test_en_tetes.py` vérifie les trois en-têtes obligatoires sur 7 routes (dont une tâche inexistante et une route inconnue) et sur une création :
+`tests/test_en_tetes.py` vérifie les trois en-têtes obligatoires sur 7 routes (dont une tâche inexistante et une route inconnue), sur une création, et les directives CSP sans repli (alerte 10055) :
 c'est le **test de non-régression du DAST**. Il s'exécute en quelques millisecondes à chaque PR, alors que le scan ZAP ne tourne qu'après le déploiement.
 Une régression sur les en-têtes est donc détectée **avant** la fusion.
 
@@ -464,12 +476,20 @@ Optimisations appliquées :
 **Choix important** : `paths-ignore` n'est **pas** appliqué aux `pull_request` de la CI. Les checks CI sont obligatoires dans le ruleset : un workflow
 ignoré ne rapporte jamais de statut, et la PR resterait bloquée indéfiniment en « Expected — Waiting for status to be reported ».
 
+Mesures sur `main` (durée du workflow ; pour le CD, somme des jobs, **hors attente d'approbation** humaine) :
+
 | Workflow | Durée avant | Optimisation | Durée après |
 |---|---|---|---|
-| CI | ≈ 33 s (médiane de 12 exécutions) | timeout, paths-ignore sur push | *à mesurer* |
-| Security | ≈ 16 s | concurrency, timeout, scan complet de nuit | *à mesurer* |
-| CD | ≈ 90 s hors attente d'approbation | paths-ignore, cache gha, timeout | *à mesurer* (0 s pour un commit de documentation) |
-| DAST | — (nouveau) | concurrency, timeout | *à mesurer* |
+| CI | 33 s (médiane de 9 exécutions) | `timeout-minutes`, `paths-ignore` sur push | 31 s |
+| Security | 15 s | `concurrency`, `timeout-minutes`, scan complet déplacé la nuit | 10 s |
+| CD | 57 s (build 28 s + recette 14 s + production 15 s) | `timeout-minutes`, `paths-ignore`, cache `type=gha` (déjà actif) | 54 s (29 + 10 + 15 s) ; **0 s** pour un commit de documentation |
+| DAST | — (nouveau) | `concurrency`, `timeout-minutes` | 1 min 31 s (scan ZAP 1 min 23 s) |
+
+**Analyse honnête** : sur un changement de code, les gains sont faibles (de 2 à 5 s), car le pipeline était déjà court et le cache Docker actif
+depuis le jour 2. Les optimisations agissent surtout sur les **cas défavorables** : un commit de documentation ne déclenche plus ni CI ni CD sur `main`
+(environ 1 min 30 s de runner et une approbation de production économisées), un job bloqué s'arrête au bout de 10 à 15 min au lieu de 6 h, une rafale de
+pushs n'exécute que le dernier, et le scan complet de l'historique n'allonge plus les PR. Le poste le plus long reste l'**attente d'approbation humaine**
+en production, que ces optimisations ne touchent pas, et le DAST (1 min 31 s), qui pourrait n'être lancé que sur les tags de version.
 
 ### 5. Indicateurs DORA et SLO
 

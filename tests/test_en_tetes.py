@@ -32,6 +32,13 @@ def test_en_tetes_securite(client, tache, methode, route):
         assert resp.headers[nom].startswith(valeur), f"{nom} incorrect sur {route}"
 
 
+def test_csp_directives_sans_repli(client):
+    """Alerte ZAP 10055 : les directives sans repli sur default-src doivent être définies."""
+    csp = client.get("/health").headers["Content-Security-Policy"]
+    for directive in ("frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'"):
+        assert directive in csp
+
+
 def test_en_tetes_sur_creation(client):
     resp = client.post("/tasks", json={"title": "Nouvelle"})
     assert resp.status_code == 201
