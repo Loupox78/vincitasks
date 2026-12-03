@@ -376,3 +376,144 @@ secret d'environnement de **production** (chiffré, jamais affiché) :
 `.github/dependabot.yml` : écosystèmes `pip`, `github-actions` et `docker`, fréquence hebdomadaire. *(PR ouvertes à compléter)*
 
 ## Jour 4 – DAST, non-régression, performance du pipeline
+
+### 1. DAST avec OWASP ZAP (PSSI R9)
+
+`dast.yml` se déclenche **après le workflow CD** (`workflow_run`, `types: [completed]`) et manuellement (`workflow_dispatch`). Le job ne
+s'exécute que si le CD a réussi (`github.event.workflow_run.conclusion == 'success'`). Il construit l'image du commit déployé, la démarre sur le runner
+(recette simulée, comme au jour 2), vérifie `/health`, crée une tâche, lance `zap-baseline.py` sur `/tasks` avec `zap-rules.tsv`, puis archive
+`zap-rapport.html` et `zap-rapport.json` (`if: always()`, conservés **90 jours** : PSSI R10). Droits du job : `contents: read` uniquement.
+
+| Règle ZAP | Décision | Justification (lien PSSI) |
+|---|---|---|
+| 10021 · X-Content-Type-Options manquant | **FAIL** | Sans `nosniff`, un navigateur peut réinterpréter une réponse JSON comme script (XSS par confusion de type). Anomalie de sévérité moyenne : **bloquante** selon R4. |
+| 10038 · Content-Security-Policy absente | **WARN** | Une API JSON n'exécute pas de contenu actif, le risque est plus faible ; l'en-tête est tout de même ajouté (défense en profondeur) et l'alerte reste visible sans bloquer. |
+| 10049 · Contenu non stockable | **IGNORE** | C'est le comportement **voulu** : `Cache-Control: no-store` empêche la mise en cache de données métier par un proxy ou le navigateur. L'alerte est informative et ne représente pas un risque. |
+
+*(Alertes supplémentaires relevées dans le rapport HTML : à compléter après la première exécution.)*
+
+### 2. Correctifs et test de non-régression
+
+Fonction `@app.after_request` dans `app/__init__.py` : `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`,
+`Cache-Control: no-store`, ainsi que `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` et `Permissions-Policy`.
+Le hook s'applique à **toutes** les réponses, y compris les erreurs 404.
+
+`tests/test_en_tetes.py` vérifie les trois en-têtes obligatoires sur 7 routes (dont une tâche inexistante et une route inconnue) et sur une création :
+c'est le **test de non-régression du DAST**. Il s'exécute en quelques millisecondes à chaque PR, alors que le scan ZAP ne tourne qu'après le déploiement.
+Une régression sur les en-têtes est donc détectée **avant** la fusion.
+
+### 3. IAST pédagogique
+
+**Fonctionnement** : la fixture remplace `get_db()` par une sonde qui enveloppe la connexion SQLite et intercepte chaque `execute()` (le **puits instrumenté**).
+Les requêtes de test envoient un **marqueur** (`ZZTAINTZZ`) dans les entrées utilisateur. Si ce marqueur se retrouve **dans le texte SQL** et non dans les
+paramètres liés, la donnée a suivi un **flux** direct de l'entrée jusqu'à la requête sans paramétrage : une injection est possible, et le test échoue.
+
+**Échec sur le code de départ** :
+
+```
+E   Left contains one more item: "SELECT * FROM tasks WHERE title LIKE '%ZZTAINTZZ%'"
+FAILED tests/test_iast.py::test_aucune_entree_utilisateur_dans_le_sql[get-/tasks/search?q=ZZTAINTZZ-None]
+1 failed, 2 passed
+```
+
+**Succès sur le code corrigé** (requête paramétrée `LIKE ?` dans `/tasks/search`) :
+
+```
+test_aucune_entree_utilisateur_dans_le_sql[post-/tasks-corps0] PASSED
+test_aucune_entree_utilisateur_dans_le_sql[get-/tasks/search?q=ZZTAINTZZ-None] PASSED
+test_aucune_entree_utilisateur_dans_le_sql[post-/tasks/import-- ZZTAINTZZ\n] PASSED
+3 passed
+```
+
+Corrections associées : `yaml.load(..., Loader=yaml.Loader)` remplacé par `yaml.safe_load` (désérialisation non sûre, bandit B506), et serveur de
+développement de `wsgi.py` limité à `127.0.0.1` sans mode debug par défaut (B104). Bandit ne remonte plus aucune anomalie.
+
+**Ce que ce test ne peut pas détecter** :
+- **la désérialisation YAML non sûre** (`yaml.load`) : le test passait déjà sur `/tasks/import` avec le code vulnérable, car le titre importé est ensuite inséré
+  avec une requête paramétrée. Le seul puits instrumenté est `execute()` : un objet Python malveillant instancié par `yaml.load` ne passe jamais par lui ;
+- **les secrets en dur, les en-têtes HTTP manquants, les droits d'accès** (aucune authentification) ou une XSS : ce ne sont pas des flux vers le SQL ;
+- **les chemins non exercés** : un IAST ne voit que le code réellement exécuté par les tests ; une route sans test n'est pas analysée ;
+- **l'injection de second ordre** ou une concaténation qui ne recopie pas le marqueur à l'identique (encodage, troncature).
+
+### 4. Performance du pipeline
+
+Optimisations appliquées :
+
+| Optimisation | Où | Effet attendu |
+|---|---|---|
+| `timeout-minutes` | les 9 jobs (10 à 15 min) | Un job bloqué ne consomme plus 6 h de runner par défaut ; échec rapide et visible. |
+| `concurrency` + `cancel-in-progress` | Security, DAST (CI déjà fait au jour 1) | Une exécution devenue obsolète est annulée dès qu'un nouveau commit arrive. |
+| Scan gitleaks complet **planifié la nuit** | Security (`schedule`) | Le scan de tout l'historique ne ralentit plus les PR, qui ne scannent que leurs commits. |
+| `paths-ignore` (`**.md`, `captures/**`) | CI et CD, **sur push uniquement** | Un commit de documentation ne reconstruit et ne redéploie plus l'image. |
+| Cache des couches Docker `type=gha` | CD (en place depuis le jour 2) | Rebuild avec 44 % des étapes servies par le cache. |
+
+**Choix important** : `paths-ignore` n'est **pas** appliqué aux `pull_request` de la CI. Les checks CI sont obligatoires dans le ruleset : un workflow
+ignoré ne rapporte jamais de statut, et la PR resterait bloquée indéfiniment en « Expected — Waiting for status to be reported ».
+
+| Workflow | Durée avant | Optimisation | Durée après |
+|---|---|---|---|
+| CI | ≈ 33 s (médiane de 12 exécutions) | timeout, paths-ignore sur push | *à mesurer* |
+| Security | ≈ 16 s | concurrency, timeout, scan complet de nuit | *à mesurer* |
+| CD | ≈ 90 s hors attente d'approbation | paths-ignore, cache gha, timeout | *à mesurer* (0 s pour un commit de documentation) |
+| DAST | — (nouveau) | concurrency, timeout | *à mesurer* |
+
+### 5. Indicateurs DORA et SLO
+
+Sortie de `python scripts/dora.py --jours 7` (3 décembre 2026) :
+
+```
+=== Indicateurs DORA sur 7 jours ===
+Fréquence de déploiement : 6, soit 0.86 par jour
+Délai de mise en production : médiane 3.6 min
+Taux d'échec des changements : 17 % (1 rollback(s))
+Temps de restauration (rollback) : médiane 1.1 min
+
+=== Performance de la CI (24 exécutions) ===
+Durée médiane : 0.55 min, p95 : 0.8 min
+Taux de succès : 83 %
+SLO 95 % des CI < 10 min : respecté
+```
+
+**Critique des hypothèses** :
+- **« Un déploiement = une exécution CD réussie »** : le CD se déclenche aussi sur les tags, donc une même version compte deux fois (fusion puis tag v1.0.0, v1.1.0).
+  Un CD réussi ne prouve pas non plus que la production a changé. Il faudrait compter les **déploiements effectifs** de l'environnement production (API Deployments de GitHub).
+- **« Un échec = un CD en échec ou un rollback »** : un CD qui échoue au build n'a rien cassé en production (ce n'est pas un échec de *changement*). À l'inverse,
+  un bug découvert en production et corrigé par un *hotfix* sans rollback n'est pas compté. Le taux de 17 % repose sur **un rollback simulé** pour l'exercice.
+- **Délai de mise en production = commit → fin du CD** : il inclut l'attente d'approbation, mais ignore le temps de revue de la PR. DORA mesure normalement du
+  **premier commit** de la PR à la production ; ici le commit de fusion est très récent, ce qui raccourcit artificiellement le délai.
+- **Temps de restauration = durée du workflow de rollback** : il omet le temps de **détection** et de **décision**, souvent le plus long dans un vrai incident.
+- **Échantillon** : 7 jours de TP et une seule personne, sans trafic réel. Les chiffres (déploiement plusieurs fois par jour, restauration en une minute)
+  correspondraient à une équipe « elite » DORA, mais ne sont pas représentatifs.
+
+**Pour une vraie équipe** : compter les déploiements de l'environnement production, relier les échecs aux incidents réels (outil de ticketing, supervision),
+mesurer la restauration depuis l'**alerte** jusqu'au retour du service, calculer le délai depuis le premier commit de la PR, et suivre les tendances sur 30 à 90 jours.
+Le SLO « 95 % des CI en moins de 10 min » est respecté (p95 = 0,8 min) : il est trop lâche pour ce projet, un objectif de 2 min serait plus utile.
+
+### 6. Analyse de cause d'un échec réel
+
+**Symptôme** : le 30 novembre, workflow **CI**, job **test**, étape `Run pytest`, exécution `46436464143` sur la branche `ci/premier-pipeline`,
+commit `ff7f1e2 Reapply "test: casse volontaire de test_health"`. Message : `AssertionError: assert 'ok' == 'ko'`. La PR #5 est restée rouge alors que
+l'on pensait avoir annulé la casse volontaire de l'étape 9.
+
+![Exécution en échec](captures/run-echec.png)
+
+**Composant défaillant** : la **configuration du dépôt** (contenu de la branche), suite à une erreur de manipulation Git ; ni le code applicatif, ni l'outil de CI.
+
+**Cinq pourquoi** :
+1. *Pourquoi la CI est-elle rouge ?* Parce que `test_health` attend `"ko"` alors que l'API renvoie `"ok"`.
+2. *Pourquoi le test attend-il encore `"ko"` ?* Parce que le dernier commit de la branche, « Reapply », a réintroduit la modification volontairement cassée.
+3. *Pourquoi un commit « Reapply » ?* Parce que `git revert HEAD` a été exécuté **deux fois** : la seconde fois, `HEAD` désignait le commit de revert, qui a donc été annulé.
+4. *Pourquoi la commande a-t-elle pu être relancée sans effet visible ?* Parce que `git revert HEAD` n'est **pas idempotent** : il vise le dernier commit, quel qu'il soit,
+   et l'état de la branche n'a pas été vérifié (`git log`) entre les deux exécutions.
+5. *Pourquoi l'erreur n'a-t-elle été découverte qu'après le push, en CI ?* Parce qu'**aucun contrôle local** ne lançait les tests avant le push : la CI était le premier
+   et le seul filet de sécurité.
+
+**Cause principale** : une commande non idempotente appliquée sans vérifier l'état de la branche, et **l'absence de contrôle avant le push**.
+
+**Correction appliquée** : un nouveau `git revert` (commit `56df6b5`) plutôt qu'un push forcé, pour garder l'historique traçable ; la CI est repassée au vert.
+
+**Contrôle ajouté** :
+- un hook **pre-push** dans `.pre-commit-config.yaml` qui exécute `pytest` : un push dont les tests échouent est refusé en local, en quelques secondes,
+  au lieu d'être découvert 18 s plus tard en CI (activation : `pre-commit install --hook-type pre-push`) ;
+- une règle d'équipe : toujours cibler un SHA explicite (`git revert <sha>`) plutôt que `HEAD`, après un `git log --oneline` ;
+- la protection de `main` (jour 1) garantissait déjà que l'erreur ne pouvait pas atteindre la production : elle a été contenue dans la PR.

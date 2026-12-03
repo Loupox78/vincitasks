@@ -3,3 +3,14 @@ repos:
     rev: v8.21.2
     hooks:
       - id: gitleaks
+
+  # Contrôle ajouté après l'analyse de cause (Jour 4) : on ne pousse jamais un code dont les tests échouent
+  - repo: local
+    hooks:
+      - id: pytest-avant-push
+        name: Tests unitaires avant push
+        entry: python -m pytest -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
