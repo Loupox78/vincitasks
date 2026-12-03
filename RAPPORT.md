@@ -373,7 +373,21 @@ secret d'environnement de **production** (chiffré, jamais affiché) :
 
 ### Partie A · 6. Dependabot
 
-`.github/dependabot.yml` : écosystèmes `pip`, `github-actions` et `docker`, fréquence hebdomadaire. *(PR ouvertes à compléter)*
+`.github/dependabot.yml` : écosystèmes `pip`, `github-actions` et `docker`, fréquence hebdomadaire. Dès la fusion, Dependabot a ouvert **11 PR** :
+
+| Écosystème | PR ouvertes |
+|---|---|
+| pip (application) | #25 gunicorn 22.0.0 → 27.0.1, #24 werkzeug 3.0.3 → 3.1.9, #23 pyyaml 6.0.2 → 6.0.4, #19 requests 2.31.0 → 2.34.2 |
+| pip (développement) | #22 ruff 0.7.4 → 0.17.6 |
+| github-actions | #21 setup-buildx-action 3 → 4, #20 build-push-action 6 → 7, #18 gitleaks-action 2 → 3, #17 setup-python 5.6.0 → 7.1.0, #16 upload-artifact 4 → 7 |
+| docker | #15 python 3.12-slim → 3.15-slim |
+
+Analyse : les PR **pip** mettent à jour des composants livrés en production dont les versions sont anciennes (`requests` 2.31.0 et `werkzeug` 3.0.3
+font l'objet de vulnérabilités publiées) : elles relèvent de la règle **R3** et sont prioritaires, chacune validée par la CI. Les **montées majeures**
+(actions v4 à v7, `ruff` 0.17 qui peut ajouter des règles de lint, image Python 3.15) peuvent casser le pipeline : revue au cas par cas, pas de fusion en bloc.
+La PR #17 montre que l'épinglage par SHA reste maintenable : Dependabot met à jour le SHA **et** le commentaire de version.
+Aucune PR Dependabot n'a été fusionnée à ce stade, comme demandé.
+
 
 ## Jour 4 – DAST, non-régression, performance du pipeline
 
