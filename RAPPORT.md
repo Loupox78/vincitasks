@@ -405,7 +405,7 @@ s'exécute que si le CD a réussi (`github.event.workflow_run.conclusion == 'suc
 |---|---|---|
 | Sans en-têtes (exécution `47086551353`) | `FAIL-NEW: 1  WARN-NEW: 3  IGNORE: 1  PASS: 63` | **Échec** : `X-Content-Type-Options Header Missing [10021]` |
 | Code corrigé, après le CD (exécution `47086120101`, 1 min 31 s) | `FAIL-NEW: 0  WARN-NEW: 1  IGNORE: 1  PASS: 66` | **Succès** ; reste `CSP: Failure to Define Directive with No Fallback [10055]` |
-| Après correction de la CSP | *0 FAIL, 0 WARN attendu* | *à confirmer* |
+| Après correction de la CSP (exécution `47093630963`, après le CD de la PR #26) | `FAIL-NEW: 0  WARN-NEW: 0  IGNORE: 1  PASS: 67` | **Succès** : plus aucune alerte |
 
 Décisions par alerte (fichier `zap-rules.tsv`, ajusté par rapport au fichier fourni) :
 
