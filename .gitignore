@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 rapport-tests*.xml
+gitleaks-report.json
+bandit-report.txt
